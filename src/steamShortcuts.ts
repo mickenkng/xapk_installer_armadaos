@@ -26,9 +26,17 @@ export async function addToSteam(launch: LaunchSpec, existingAppId?: number | nu
   }
   if (launch.launchOptions) {
     try {
-      client.SetShortcutLaunchOptions?.(appid, launch.launchOptions);
+      if (client.SetShortcutLaunchOptions) {
+        client.SetShortcutLaunchOptions(appid, launch.launchOptions);
+      } else if (client.SetAppLaunchOptions) {
+        await client.SetAppLaunchOptions(appid, launch.launchOptions);
+      }
     } catch {
-      // Best-effort launch options
+      try {
+        await client.SetAppLaunchOptions?.(appid, launch.launchOptions);
+      } catch {
+        // Best-effort launch options
+      }
     }
   }
   if (launch.compatTool) {

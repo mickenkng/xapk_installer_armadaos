@@ -215,12 +215,27 @@ class TestSplitApkInstaller(unittest.TestCase):
 
         res = self.installer.install_bundle(str(apk_path), storage_root=str(sd_root))
         dest = Path(res["app"]["installDir"])
+        compat_dir = Path(res["app"]["compatDataPath"])
         self.assertTrue(str(dest).startswith(str(sd_root)))
         self.assertTrue((dest / "base.apk").is_file())
+        self.assertTrue(compat_dir.is_dir())
+        self.assertNotEqual(compat_dir.parent, dest)  # sibling .compatdata, not inside APK dir
+        self.assertIn(f"STEAM_COMPAT_DATA_PATH={compat_dir}", res["launchSpec"]["launchOptions"])
+        self.assertIn("%command%", res["launchSpec"]["launchOptions"])
 
+        # Updating the app must preserve compatDataPath and its files
+        marker = compat_dir / "external" / "downloaded_assets.bin"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"BIGDATA")
+        res2 = self.installer.install_bundle(str(apk_path), storage_root=str(sd_root))
+        self.assertTrue(res2["isUpdate"])
+        self.assertTrue(marker.is_file())
+
+        # Uninstalling cleans up both APK folder and SD compatdata folder
         unres = self.installer.uninstall_app(res["app"]["id"])
         self.assertTrue(unres["removed"])
         self.assertFalse(dest.exists())
+        self.assertFalse(compat_dir.exists())
 
 
 if __name__ == "__main__":

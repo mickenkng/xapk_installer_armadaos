@@ -32,6 +32,8 @@ export interface StorageTarget {
   path: string;
   freeBytes: number;
   totalBytes: number;
+  fsType?: string;
+  supportsCompatData?: boolean;
 }
 
 export interface BundleInfo {
@@ -65,6 +67,7 @@ export interface InstalledApp {
   format: string;
   installDir: string;
   storageRoot?: string;
+  compatDataPath?: string | null;
   baseApk: string;
   splitCount: number;
   obbCount: number;
@@ -79,6 +82,11 @@ export interface InstallResult {
   launchSpec: LaunchSpec;
   isUpdate: boolean;
   movedStorage: boolean;
+}
+
+export interface EnableCompatDataResult {
+  app: InstalledApp;
+  launchSpec: LaunchSpec;
 }
 
 export interface UninstallResult {
@@ -98,6 +106,7 @@ declare global {
         ) => Promise<number>;
         SetShortcutName?: (appid: number, name: string) => void;
         SetShortcutLaunchOptions?: (appid: number, launchOptions: string) => void;
+        SetAppLaunchOptions?: (appid: number, launchOptions: string) => Promise<void> | void;
         SpecifyCompatTool?: (appid: number, toolName: string) => Promise<void>;
         RemoveShortcut?: (appid: number) => void;
         RunGame?: (gameid: string, unknown1: string, unknown2: number, unknown3: number) => void;

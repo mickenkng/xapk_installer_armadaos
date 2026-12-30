@@ -2,6 +2,7 @@ import { callable } from "@decky/api";
 import type {
   BundleInfo,
   DirectoryListing,
+  EnableCompatDataResult,
   EnvironmentStatus,
   InstalledApp,
   InstallResult,
@@ -20,5 +21,8 @@ export const installBundle = callable<
 export const listInstalled = callable<[], InstalledApp[]>("list_installed");
 export const saveSteamAppId = callable<[appId: string, steamAppId: number], boolean>(
   "save_steam_appid"
+);
+export const enableSdCompatData = callable<[appId: string], EnableCompatDataResult>(
+  "enable_sd_compatdata"
 );
 export const uninstallApp = callable<[appId: string], UninstallResult>("uninstall_app");

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -13,7 +14,33 @@ from .axml import extract_apk_metadata_from_path, extract_apk_metadata_from_zip
 
 ANDROID_COMPAT_TOOL = "lepton_armada"
 ANDROID_COMPAT_TOOL_DIR = "/usr/share/steam/compatibilitytools.d/lepton-armada"
+ARMADA_LAUNCH_WRAPPER = "/usr/libexec/armada/armada-game-launch"
 SUPPORTED_EXTENSIONS = (".xapk", ".apkm", ".apks", ".apk")
+UNSUPPORTED_COMPATDATA_FS_TYPES = frozenset({"vfat", "exfat", "fat32", "msdos", "ntfs", "ntfs3"})
+
+
+def _detect_fs_type(path: Path) -> str:
+    """Detect filesystem type for a path via /proc/mounts (longest mount-point match)."""
+    try:
+        target = os.path.realpath(str(path))
+        best_mount = ""
+        best_fs = ""
+        with open("/proc/mounts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount_point = parts[1].replace("\\040", " ")
+                fs_type = parts[2]
+                if target == mount_point or (
+                    mount_point == "/" or target.startswith(mount_point.rstrip("/") + "/")
+                ):
+                    if len(mount_point) > len(best_mount):
+                        best_mount = mount_point
+                        best_fs = fs_type
+        return best_fs
+    except OSError:
+        return ""
 
 # Matches ArmadaOS liblepton-armada.sh: [[ "${NAME}" =~ ^[A-Za-z0-9_.-]+\.apk$ ]]
 VALID_LEPTON_APK_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.apk$")
@@ -254,6 +281,8 @@ class SplitApkInstaller:
                 total_bytes = usage.total
             except OSError:
                 pass
+            fs_type = _detect_fs_type(Path(real_probe))
+            supports_compatdata = fs_type.lower() not in UNSUPPORTED_COMPATDATA_FS_TYPES
             targets.append(
                 {
                     "id": target_id,
@@ -261,6 +290,8 @@ class SplitApkInstaller:
                     "path": str(apps_dir),
                     "freeBytes": free_bytes,
                     "totalBytes": total_bytes,
+                    "fsType": fs_type,
+                    "supportsCompatData": supports_compatdata,
                 }
             )
 
@@ -535,6 +566,20 @@ class SplitApkInstaller:
         if moved_storage and old_install_dir and old_install_dir.is_dir():
             shutil.rmtree(old_install_dir, ignore_errors=True)
 
+        # If installing on external/SD storage with a Linux filesystem (ext4/btrfs/etc.),
+        # create a dedicated sibling .compatdata/<pkg> directory so Android's /data and
+        # /storage/emulated/0 (in-game resource downloads) live on the SD card instead of
+        # internal storage, while remaining untouched when the APK folder is updated.
+        compat_data_path: Optional[str] = None
+        is_external_storage = target_root.resolve() != self.apps_root.resolve()
+        if is_external_storage:
+            fs_type = _detect_fs_type(target_root)
+            if fs_type.lower() not in UNSUPPORTED_COMPATDATA_FS_TYPES:
+                compat_dir = target_root / ".compatdata" / package_dir_name
+                compat_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(compat_dir, 0o755)
+                compat_data_path = str(compat_dir)
+
         base_apk_path = dest_dir / "base.apk"
         state = self._load_state()
         record = {
@@ -545,6 +590,7 @@ class SplitApkInstaller:
             "format": info["format"],
             "installDir": str(dest_dir),
             "storageRoot": str(target_root),
+            "compatDataPath": compat_data_path,
             "baseApk": str(base_apk_path),
             "splitCount": len(installed_splits),
             "obbCount": len(installed_obbs),
@@ -562,12 +608,53 @@ class SplitApkInstaller:
             "movedStorage": moved_storage,
         }
 
+    def enable_sd_compatdata(self, app_id: str) -> Dict[str, Any]:
+        """Enable SD card STEAM_COMPAT_DATA_PATH for an existing app installed on external storage."""
+        state = self._load_state()
+        record = state.get(app_id)
+        if not record:
+            raise ValueError(f"App not found: {app_id}")
+
+        storage_root = Path(record.get("storageRoot") or Path(record["installDir"]).parent)
+        if storage_root.resolve() == self.apps_root.resolve():
+            raise ValueError("App is installed on internal storage")
+
+        fs_type = _detect_fs_type(storage_root)
+        if fs_type and fs_type.lower() in UNSUPPORTED_COMPATDATA_FS_TYPES:
+            raise ValueError(
+                f"SD card filesystem '{fs_type}' does not support Linux overlayfs; format as ext4 or btrfs"
+            )
+
+        compat_dir = storage_root / ".compatdata" / app_id
+        compat_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(compat_dir, 0o755)
+        record["compatDataPath"] = str(compat_dir)
+        record["storageRoot"] = str(storage_root)
+        state[app_id] = record
+        self._save_state(state)
+
+        return {
+            "app": record,
+            "launchSpec": self._make_launch_spec(record),
+        }
+
     def _make_launch_spec(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        has_wrapper = os.path.isfile(ARMADA_LAUNCH_WRAPPER)
+        compat_data_path = record.get("compatDataPath")
+        if compat_data_path:
+            env_prefix = f"STEAM_COMPAT_DATA_PATH={shlex.quote(str(compat_data_path))}"
+            if has_wrapper:
+                launch_options = f"{env_prefix} {ARMADA_LAUNCH_WRAPPER} %command%"
+            else:
+                launch_options = f"{env_prefix} %command%"
+        else:
+            launch_options = f"{ARMADA_LAUNCH_WRAPPER} %command%" if has_wrapper else ""
+
         return {
             "name": record["name"],
             "exe": record["baseApk"],
             "startDir": record["installDir"],
-            "launchOptions": "",
+            "launchOptions": launch_options,
             "compatTool": ANDROID_COMPAT_TOOL,
         }
 
@@ -602,29 +689,36 @@ class SplitApkInstaller:
         return True
 
     def uninstall_app(self, app_id: str) -> Dict[str, Any]:
-        """Remove an installed app directory and its state record."""
+        """Remove an installed app directory, any SD compatdata directory, and its state record."""
         state = self._load_state()
         record = state.pop(app_id, None)
         if not record:
             return {"removed": False, "steamAppId": None}
 
-        install_dir = Path(record["installDir"])
         allowed_roots = [self.apps_root]
         if record.get("storageRoot"):
             allowed_roots.append(Path(record["storageRoot"]))
         for target in self.list_storage_targets():
             allowed_roots.append(Path(target["path"]))
 
-        # Safety check: only delete directories inside a known Applications/Android root
-        resolved_install = install_dir.resolve()
-        for root in allowed_roots:
-            try:
-                resolved_install.relative_to(root.resolve())
-                if install_dir.is_dir():
-                    shutil.rmtree(install_dir)
-                break
-            except ValueError:
-                continue
+        def _safe_rmtree(path_str: Optional[str]) -> None:
+            if not path_str:
+                return
+            p = Path(path_str)
+            if not p.exists():
+                return
+            resolved = p.resolve()
+            for root in allowed_roots:
+                try:
+                    resolved.relative_to(root.resolve())
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    break
+                except ValueError:
+                    continue
+
+        _safe_rmtree(record.get("installDir"))
+        _safe_rmtree(record.get("compatDataPath"))
 
         self._save_state(state)
         return {"removed": True, "steamAppId": record.get("steamAppId")}

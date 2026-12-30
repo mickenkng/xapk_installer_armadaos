@@ -54,6 +54,10 @@ class Plugin:
     async def save_steam_appid(self, app_id: str, steam_appid: int) -> bool:
         return self.installer.save_steam_appid(app_id, steam_appid)
 
+    async def enable_sd_compatdata(self, app_id: str) -> Dict[str, Any]:
+        decky.logger.info("Enabling SD compatdata for app: %s", app_id)
+        return self.installer.enable_sd_compatdata(app_id)
+
     async def uninstall_app(self, app_id: str) -> Dict[str, Any]:
         decky.logger.info("Uninstalling app: %s", app_id)
         return self.installer.uninstall_app(app_id)

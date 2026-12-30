@@ -27,6 +27,7 @@ import {
 } from "react-icons/fa";
 import {
   checkEnvironment,
+  enableSdCompatData,
   inspectBundle,
   installBundle,
   listInstalled,
@@ -233,6 +234,25 @@ const Content: React.FC = () => {
       toaster.toast({
         title: "Shortcut Created",
         body: `${app.name} configured with Lepton`,
+      });
+      await refreshInstalled();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleEnableSdData = async (app: InstalledApp) => {
+    setBusy(`Configuring SD storage for ${app.name}...`);
+    setError(null);
+    try {
+      const res = await enableSdCompatData(app.id);
+      const appid = await addToSteam(res.launchSpec, res.app.steamAppId);
+      await saveSteamAppId(res.app.id, appid);
+      toaster.toast({
+        title: "SD Data Enabled",
+        body: `${res.app.name} downloads will now use the SD card`,
       });
       await refreshInstalled();
     } catch (err) {
@@ -616,6 +636,13 @@ const Content: React.FC = () => {
                           {formatBytes(target.freeBytes)} free
                         </span>
                       </div>
+                      {isSd && (
+                        <div style={{ fontSize: "10px", opacity: 0.72, marginBottom: "5px" }}>
+                          {target.supportsCompatData === false
+                            ? `${target.fsType || "Non-Linux FS"} — APKs only (format ext4/btrfs for game data)`
+                            : `${target.fsType ? `${target.fsType} • ` : ""}APKs + in-game downloads on SD`}
+                        </div>
+                      )}
                       <div
                         style={{
                           height: "4px",
@@ -661,110 +688,147 @@ const Content: React.FC = () => {
               </div>
             </PanelSectionRow>
           ) : (
-            installed.map((app) => (
-              <PanelSectionRow key={app.id}>
-                <div style={cardStyle}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "6px",
-                      marginBottom: "2px",
-                    }}
-                  >
-                    <span
+            installed.map((app) => {
+              const isExternal = Boolean(
+                app.storageRoot && env?.appsRoot && app.storageRoot !== env.appsRoot
+              );
+              const needsSdData = isExternal && !app.compatDataPath;
+
+              return (
+                <PanelSectionRow key={app.id}>
+                  <div style={cardStyle}>
+                    <div
                       style={{
-                        fontWeight: 700,
-                        fontSize: "13px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "6px",
+                        marginBottom: "2px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          fontSize: "13px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {app.name}
+                      </span>
+                      <span
+                        style={{
+                          ...chipStyle,
+                          flexShrink: 0,
+                          color: app.compatDataPath ? "#6ee7b7" : "#d1d5db",
+                        }}
+                      >
+                        {storageBadgeForApp(app, storageTargets)}
+                        {app.compatDataPath ? " • Data" : ""}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: "11px",
+                        opacity: 0.7,
+                        marginBottom: "8px",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {app.name}
-                    </span>
-                    <span style={{ ...chipStyle, flexShrink: 0 }}>
-                      {storageBadgeForApp(app, storageTargets)}
-                    </span>
-                  </div>
+                      {app.packageName}
+                      {app.version ? ` • v${app.version}` : ""} • {app.splitCount} splits
+                      {app.obbCount > 0 ? ` • ${app.obbCount} OBB` : ""}
+                    </div>
 
-                  <div
-                    style={{
-                      fontSize: "11px",
-                      opacity: 0.7,
-                      marginBottom: "8px",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {app.packageName}
-                    {app.version ? ` • v${app.version}` : ""} • {app.splitCount} splits
-                    {app.obbCount > 0 ? ` • ${app.obbCount} OBB` : ""}
-                  </div>
-
-                  <Focusable
-                    flow-children="horizontal"
-                    style={{ display: "flex", gap: "6px", width: "100%" }}
-                  >
-                    {app.steamAppId ? (
-                      <DialogButtonPrimary
-                        disabled={Boolean(busy)}
-                        onClick={() => handleLaunch(app)}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          padding: "7px 8px",
-                          fontSize: "12px",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: "6px",
-                        }}
-                      >
-                        <FaPlay />
-                        <span>Launch</span>
-                      </DialogButtonPrimary>
-                    ) : (
-                      <DialogButton
-                        disabled={Boolean(busy)}
-                        onClick={() => handleReaddShortcut(app)}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          padding: "7px 8px",
-                          fontSize: "12px",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: "6px",
-                        }}
-                      >
-                        <FaPlus />
-                        <span>Add to Steam</span>
-                      </DialogButton>
+                    {needsSdData && (
+                      <div style={{ marginBottom: "6px" }}>
+                        <DialogButton
+                          disabled={Boolean(busy)}
+                          onClick={() => handleEnableSdData(app)}
+                          style={{
+                            width: "100%",
+                            padding: "6px 8px",
+                            fontSize: "11px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: "6px",
+                            backgroundColor: "rgba(16, 185, 129, 0.2)",
+                            border: "1px solid rgba(52, 211, 153, 0.5)",
+                          }}
+                        >
+                          <FaSdCard />
+                          <span>Store In-Game Downloads on SD</span>
+                        </DialogButton>
+                      </div>
                     )}
 
-                    <DialogButton
-                      disabled={Boolean(busy)}
-                      onClick={() => confirmUninstall(app)}
-                      style={{
-                        width: "40px",
-                        minWidth: "40px",
-                        padding: "7px 0",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        color: "#fca5a5",
-                      }}
+                    <Focusable
+                      flow-children="horizontal"
+                      style={{ display: "flex", gap: "6px", width: "100%" }}
                     >
-                      <FaTrash />
-                    </DialogButton>
-                  </Focusable>
-                </div>
-              </PanelSectionRow>
-            ))
+                      {app.steamAppId ? (
+                        <DialogButtonPrimary
+                          disabled={Boolean(busy)}
+                          onClick={() => handleLaunch(app)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            padding: "7px 8px",
+                            fontSize: "12px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: "6px",
+                          }}
+                        >
+                          <FaPlay />
+                          <span>Launch</span>
+                        </DialogButtonPrimary>
+                      ) : (
+                        <DialogButton
+                          disabled={Boolean(busy)}
+                          onClick={() => handleReaddShortcut(app)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            padding: "7px 8px",
+                            fontSize: "12px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: "6px",
+                          }}
+                        >
+                          <FaPlus />
+                          <span>Add to Steam</span>
+                        </DialogButton>
+                      )}
+
+                      <DialogButton
+                        disabled={Boolean(busy)}
+                        onClick={() => confirmUninstall(app)}
+                        style={{
+                          width: "40px",
+                          minWidth: "40px",
+                          padding: "7px 0",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          color: "#fca5a5",
+                        }}
+                      >
+                        <FaTrash />
+                      </DialogButton>
+                    </Focusable>
+                  </div>
+                </PanelSectionRow>
+              );
+            })
           )}
 
           <PanelSectionRow>
