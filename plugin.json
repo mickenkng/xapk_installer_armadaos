@@ -1,0 +1,11 @@
+{
+  "name": "XAPK Installer",
+  "author": "mickenkng",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["android", "lepton", "armadaos", "xapk", "apk"],
+    "description": "Install split APK bundles (.xapk, .apkm, .apks) and standalone .apk files into ArmadaOS Lepton.",
+    "image": ""
+  }
+}

@@ -1,0 +1,21 @@
+import { callable } from "@decky/api";
+import type {
+  BundleInfo,
+  DirectoryListing,
+  EnvironmentStatus,
+  InstalledApp,
+  InstallResult,
+  UninstallResult,
+} from "./types";
+
+export const checkEnvironment = callable<[], EnvironmentStatus>("check_environment");
+export const listDirectory = callable<[path?: string | null], DirectoryListing>("list_directory");
+export const inspectBundle = callable<[path: string], BundleInfo>("inspect_bundle");
+export const installBundle = callable<[path: string, customName?: string | null], InstallResult>(
+  "install_bundle"
+);
+export const listInstalled = callable<[], InstalledApp[]>("list_installed");
+export const saveSteamAppId = callable<[appId: string, steamAppId: number], boolean>(
+  "save_steam_appid"
+);
+export const uninstallApp = callable<[appId: string], UninstallResult>("uninstall_app");
