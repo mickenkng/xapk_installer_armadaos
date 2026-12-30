@@ -145,6 +145,43 @@ class TestSplitApkInstaller(unittest.TestCase):
         self.assertFalse((dest / ".armada-apks").exists())
         self.assertEqual(res["app"]["splitCount"], 0)
 
+    def test_asset_pack_not_mistaken_for_base_apk(self) -> None:
+        bundle_path = self.root / "com.hoyoverse.nap_388.xapk"
+
+        def _make_asset_apk() -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("AndroidManifest.xml", "<manifest split='AssetPack'/>")
+                zf.writestr("assets/big.bin", b"0" * 1024)
+            return buf.getvalue()
+
+        def _make_real_base_apk() -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(
+                    "AndroidManifest.xml",
+                    "<manifest><action name='android.intent.action.MAIN'/></manifest>",
+                )
+                zf.writestr("classes.dex", b"dex\n035\x00")
+            return buf.getvalue()
+
+        with zipfile.ZipFile(bundle_path, "w") as zf:
+            # Alphabetically before com.HoYoverse.Nap-388.apk
+            zf.writestr("AssetPack-388.apk", _make_asset_apk())
+            zf.writestr("com.HoYoverse.Nap-388.apk", _make_real_base_apk())
+            zf.writestr("config.arm64_v8a-388.apk", _make_asset_apk())
+
+        res = self.installer.install_bundle(str(bundle_path))
+        dest = Path(res["app"]["installDir"])
+        armada_apks = (dest / ".armada-apks").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            armada_apks,
+            ["base.apk", "AssetPack-388.apk", "config.arm64_v8a-388.apk"],
+        )
+        # Verify base.apk is the real base APK with classes.dex
+        with zipfile.ZipFile(dest / "base.apk") as zf:
+            self.assertIn("classes.dex", zf.namelist())
+
 
 if __name__ == "__main__":
     unittest.main()

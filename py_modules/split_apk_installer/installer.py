@@ -82,7 +82,31 @@ def _filter_arm64_splits(split_members: List[str]) -> Tuple[List[str], List[str]
     return kept, skipped
 
 
+def _apk_has_member(zf: zipfile.ZipFile, apk_member: str, inner_name: str) -> bool:
+    try:
+        with zf.open(apk_member) as inner_stream:
+            with zipfile.ZipFile(inner_stream) as inner_zip:
+                return inner_name in inner_zip.namelist()
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return False
+
+
+def _apk_manifest_has_launcher(zf: zipfile.ZipFile, apk_member: str) -> bool:
+    """Check if binary AndroidManifest.xml mentions MAIN/LAUNCHER (UTF-8 or UTF-16LE)."""
+    try:
+        with zf.open(apk_member) as inner_stream:
+            with zipfile.ZipFile(inner_stream) as inner_zip:
+                raw = inner_zip.read("AndroidManifest.xml")
+                return (
+                    b"android.intent.action.MAIN" in raw
+                    or "android.intent.action.MAIN".encode("utf-16le") in raw
+                )
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return False
+
+
 def _detect_base_apk(
+    zf: zipfile.ZipFile,
     apk_members: List[str],
     manifest: Optional[Dict[str, Any]],
     package_name: Optional[str],
@@ -108,25 +132,37 @@ def _detect_base_apk(
             if Path(m).name.lower() == preferred:
                 return m
 
-    # 3. <package_name>.apk (common in APKPure XAPKs)
+    # 3. <package_name>.apk or <package_name>-<version>.apk (e.g. com.HoYoverse.Nap-388.apk)
     if package_name:
-        target_name = f"{package_name}.apk".lower()
+        pkg_lower = package_name.lower()
         for m in apk_members:
-            if Path(m).name.lower() == target_name:
+            fname = Path(m).name.lower()
+            if fname == f"{pkg_lower}.apk" or fname.startswith(f"{pkg_lower}-"):
                 return m
 
-    # 4. Heuristic: prefer an APK that doesn't look like a config/split APK
+    # 4. Content-based detection: base APK has AndroidManifest.xml with MAIN action and/or classes.dex
+    #    whereas asset packs and config splits do not.
     non_config = [
         m
         for m in apk_members
         if not re.match(r"^(split_)?config\.", Path(m).name, re.I)
         and not Path(m).name.lower().startswith("split_")
     ]
-    if len(non_config) == 1:
-        return non_config[0]
+    candidates = non_config if non_config else apk_members
 
-    # 5. Fallback to first non-config or first APK
-    return non_config[0] if non_config else apk_members[0]
+    launcher_apks = [m for m in candidates if _apk_manifest_has_launcher(zf, m)]
+    if len(launcher_apks) == 1:
+        return launcher_apks[0]
+    if launcher_apks:
+        candidates = launcher_apks
+
+    dex_apks = [m for m in candidates if _apk_has_member(zf, m, "classes.dex")]
+    if len(dex_apks) == 1:
+        return dex_apks[0]
+    if dex_apks:
+        candidates = dex_apks
+
+    return candidates[0]
 
 
 def _read_json_member(zf: zipfile.ZipFile, name: str) -> Optional[Dict[str, Any]]:
@@ -252,7 +288,7 @@ class SplitApkInstaller:
             if not apk_members:
                 raise ValueError(f"No APK files found inside {bundle_path.name}")
 
-            base_member = _detect_base_apk(apk_members, manifest, package_name)
+            base_member = _detect_base_apk(zf, apk_members, manifest, package_name)
             raw_splits = [m for m in apk_members if m != base_member]
             kept_splits, skipped_splits = _filter_arm64_splits(raw_splits)
 
@@ -299,6 +335,7 @@ class SplitApkInstaller:
         staging_dir = Path(
             tempfile.mkdtemp(prefix=f".staging_{package_dir_name}_", dir=str(self.apps_root))
         )
+        os.chmod(staging_dir, 0o755)
         try:
             used_names = {"base.apk"}
             installed_splits: List[str] = []
