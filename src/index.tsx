@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { definePlugin, toaster } from "@decky/api";
 import {
   ButtonItem,
+  DropdownItem,
   PanelSection,
   PanelSectionRow,
   staticClasses,
@@ -11,6 +12,7 @@ import {
   FaArrowUp,
   FaBoxOpen,
   FaFolder,
+  FaHdd,
   FaPlay,
   FaPlus,
   FaSync,
@@ -22,6 +24,7 @@ import {
   installBundle,
   listDirectory,
   listInstalled,
+  listStorageTargets,
   saveSteamAppId,
   uninstallApp,
 } from "./api";
@@ -31,6 +34,7 @@ import type {
   DirectoryListing,
   EnvironmentStatus,
   InstalledApp,
+  StorageTarget,
 } from "./types";
 
 function formatBytes(bytes: number): string {
@@ -44,6 +48,8 @@ function formatBytes(bytes: number): string {
 
 const Content: React.FC = () => {
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
+  const [storageTargets, setStorageTargets] = useState<StorageTarget[]>([]);
+  const [selectedStorage, setSelectedStorage] = useState<string>("");
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [selectedBundle, setSelectedBundle] = useState<BundleInfo | null>(null);
   const [installed, setInstalled] = useState<InstalledApp[]>([]);
@@ -69,11 +75,24 @@ const Content: React.FC = () => {
     }
   }, []);
 
+  const refreshStorage = useCallback(async () => {
+    try {
+      const targets = await listStorageTargets();
+      setStorageTargets(targets);
+      setSelectedStorage((prev) =>
+        prev && targets.some((t) => t.path === prev) ? prev : targets[0]?.path || ""
+      );
+    } catch {
+      // Best-effort storage discovery
+    }
+  }, []);
+
   useEffect(() => {
     checkEnvironment().then(setEnv).catch(() => {});
+    refreshStorage();
     loadDirectory(null);
     refreshInstalled();
-  }, [loadDirectory, refreshInstalled]);
+  }, [loadDirectory, refreshInstalled, refreshStorage]);
 
   const handleInspect = async (path: string) => {
     setBusy("Inspecting archive...");
@@ -81,6 +100,10 @@ const Content: React.FC = () => {
     try {
       const info = await inspectBundle(path);
       setSelectedBundle(info);
+      // If updating an existing app, default storage to where it is currently installed
+      if (info.existingApp?.storageRoot) {
+        setSelectedStorage(info.existingApp.storageRoot);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setSelectedBundle(null);
@@ -91,23 +114,40 @@ const Content: React.FC = () => {
 
   const handleInstall = async () => {
     if (!selectedBundle) return;
-    setBusy(`Installing ${selectedBundle.name}...`);
+    const isUpdate = Boolean(selectedBundle.existingApp);
+    setBusy(`${isUpdate ? "Updating" : "Installing"} ${selectedBundle.name}...`);
     setError(null);
     try {
-      const result = await installBundle(selectedBundle.path, selectedBundle.name);
-      const appid = await addToSteam(result.launchSpec, result.app.steamAppId);
+      const result = await installBundle(
+        selectedBundle.path,
+        selectedBundle.name,
+        selectedStorage || null
+      );
+
+      let appid: number;
+      if (result.movedStorage && result.app.steamAppId) {
+        // Path changed to a different drive: replace old shortcut with new path
+        removeFromSteam(result.app.steamAppId);
+        appid = await addToSteam(result.launchSpec, null);
+      } else {
+        // Reuse existing steamAppId on update so no duplicate non-Steam game is created
+        appid = await addToSteam(result.launchSpec, result.app.steamAppId);
+      }
       await saveSteamAppId(result.app.id, appid);
+
       toaster.toast({
-        title: "Installed to Lepton",
-        body: `${result.app.name} added to Steam (${result.app.splitCount} splits)`,
+        title: result.isUpdate ? "Updated in Lepton" : "Installed to Lepton",
+        body: result.isUpdate
+          ? `${result.app.name} updated in place (${result.app.splitCount} splits)`
+          : `${result.app.name} added to Steam (${result.app.splitCount} splits)`,
       });
       setSelectedBundle(null);
-      await refreshInstalled();
+      await Promise.all([refreshInstalled(), refreshStorage()]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       toaster.toast({
-        title: "Install failed",
+        title: isUpdate ? "Update failed" : "Install failed",
         body: msg,
       });
     } finally {
@@ -158,13 +198,18 @@ const Content: React.FC = () => {
         title: "Uninstalled",
         body: `${app.name} removed`,
       });
-      await refreshInstalled();
+      await Promise.all([refreshInstalled(), refreshStorage()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
     }
   };
+
+  const storageOptions = storageTargets.map((t) => ({
+    data: t.path,
+    label: `${t.label} (${formatBytes(t.freeBytes)} free)`,
+  }));
 
   return (
     <div>
@@ -197,14 +242,42 @@ const Content: React.FC = () => {
         </PanelSection>
       )}
 
+      {storageOptions.length > 0 && (
+        <PanelSection title="Install Location">
+          <PanelSectionRow>
+            <DropdownItem
+              label={
+                <span>
+                  <FaHdd style={{ marginRight: "6px" }} />
+                  Storage
+                </span>
+              }
+              rgOptions={storageOptions}
+              selectedOption={selectedStorage}
+              disabled={Boolean(busy)}
+              onChange={(option) => setSelectedStorage(String(option.data))}
+            />
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
       {selectedBundle && (
-        <PanelSection title="Ready to Install">
+        <PanelSection title={selectedBundle.existingApp ? "Ready to Update" : "Ready to Install"}>
           <PanelSectionRow>
             <div style={{ fontSize: "12px", lineHeight: 1.5 }}>
               <div>
                 <strong>{selectedBundle.name}</strong>
               </div>
               <div style={{ opacity: 0.8 }}>{selectedBundle.packageName}</div>
+              {selectedBundle.existingApp && (
+                <div style={{ color: "#34d399" }}>
+                  Already installed
+                  {selectedBundle.existingApp.version
+                    ? ` (v${selectedBundle.existingApp.version})`
+                    : ""}
+                  {" — will update without creating a duplicate Steam shortcut"}
+                </div>
+              )}
               <div style={{ opacity: 0.8 }}>
                 Format: .{selectedBundle.format}
                 {selectedBundle.version ? ` • v${selectedBundle.version}` : ""} •{" "}
@@ -223,8 +296,17 @@ const Content: React.FC = () => {
           </PanelSectionRow>
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={Boolean(busy)} onClick={handleInstall}>
-              <FaPlus style={{ marginRight: "6px" }} />
-              Install &amp; Add to Steam
+              {selectedBundle.existingApp ? (
+                <>
+                  <FaSync style={{ marginRight: "6px" }} />
+                  Update App (Keep Shortcut)
+                </>
+              ) : (
+                <>
+                  <FaPlus style={{ marginRight: "6px" }} />
+                  Install &amp; Add to Steam
+                </>
+              )}
             </ButtonItem>
           </PanelSectionRow>
           <PanelSectionRow>

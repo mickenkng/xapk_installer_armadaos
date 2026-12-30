@@ -25,6 +25,14 @@ export interface DirectoryListing {
   quickPaths: QuickPath[];
 }
 
+export interface StorageTarget {
+  id: string;
+  label: string;
+  path: string;
+  freeBytes: number;
+  totalBytes: number;
+}
+
 export interface BundleInfo {
   path: string;
   format: string;
@@ -37,6 +45,7 @@ export interface BundleInfo {
   obbFiles: string[];
   totalSize: number;
   hasIcon: boolean;
+  existingApp?: InstalledApp | null;
 }
 
 export interface LaunchSpec {
@@ -54,6 +63,7 @@ export interface InstalledApp {
   version: string;
   format: string;
   installDir: string;
+  storageRoot?: string;
   baseApk: string;
   splitCount: number;
   obbCount: number;
@@ -66,6 +76,8 @@ export interface InstalledApp {
 export interface InstallResult {
   app: InstalledApp;
   launchSpec: LaunchSpec;
+  isUpdate: boolean;
+  movedStorage: boolean;
 }
 
 export interface UninstallResult {

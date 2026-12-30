@@ -182,6 +182,46 @@ class TestSplitApkInstaller(unittest.TestCase):
         with zipfile.ZipFile(dest / "base.apk") as zf:
             self.assertIn("classes.dex", zf.namelist())
 
+    def test_update_in_place_preserves_steam_appid(self) -> None:
+        v1 = self.root / "Game_v1.apkm"
+        v2 = self.root / "Game_v2.apkm"
+        for path, ver in ((v1, "1.0"), (v2, "2.0")):
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr(
+                    "info.json",
+                    json.dumps({"pname": "com.example.upd", "app_name": "My Game", "release_version": ver}),
+                )
+                zf.writestr("base.apk", _make_fake_apk_bytes(ver))
+                zf.writestr("split_config.arm64_v8a.apk", _make_fake_apk_bytes(ver))
+
+        res1 = self.installer.install_bundle(str(v1))
+        self.assertFalse(res1["isUpdate"])
+        self.installer.save_steam_appid(res1["app"]["id"], 987654321)
+
+        info2 = self.installer.inspect_bundle(str(v2))
+        self.assertIsNotNone(info2["existingApp"])
+        self.assertEqual(info2["existingApp"]["steamAppId"], 987654321)
+
+        res2 = self.installer.install_bundle(str(v2))
+        self.assertTrue(res2["isUpdate"])
+        self.assertFalse(res2["movedStorage"])
+        self.assertEqual(res2["app"]["version"], "2.0")
+        self.assertEqual(res2["app"]["steamAppId"], 987654321)
+
+    def test_install_to_sd_storage_and_uninstall(self) -> None:
+        sd_root = self.root / "sd_card" / "Applications" / "Android"
+        apk_path = self.root / "BigGame.apk"
+        apk_path.write_bytes(_make_fake_apk_bytes("big"))
+
+        res = self.installer.install_bundle(str(apk_path), storage_root=str(sd_root))
+        dest = Path(res["app"]["installDir"])
+        self.assertTrue(str(dest).startswith(str(sd_root)))
+        self.assertTrue((dest / "base.apk").is_file())
+
+        unres = self.installer.uninstall_app(res["app"]["id"])
+        self.assertTrue(unres["removed"])
+        self.assertFalse(dest.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

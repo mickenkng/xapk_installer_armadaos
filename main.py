@@ -28,6 +28,9 @@ class Plugin:
     async def check_environment(self) -> Dict[str, Any]:
         return self.installer.check_environment()
 
+    async def list_storage_targets(self) -> List[Dict[str, Any]]:
+        return self.installer.list_storage_targets()
+
     async def list_directory(self, path: Optional[str] = None) -> Dict[str, Any]:
         return self.installer.list_directory(path)
 
@@ -35,10 +38,15 @@ class Plugin:
         return self.installer.inspect_bundle(path)
 
     async def install_bundle(
-        self, path: str, custom_name: Optional[str] = None
+        self,
+        path: str,
+        custom_name: Optional[str] = None,
+        storage_root: Optional[str] = None,
     ) -> Dict[str, Any]:
-        decky.logger.info("Installing bundle: %s", path)
-        return self.installer.install_bundle(path, custom_name=custom_name)
+        decky.logger.info("Installing bundle: %s (storage=%s)", path, storage_root or "default")
+        return self.installer.install_bundle(
+            path, custom_name=custom_name, storage_root=storage_root
+        )
 
     async def list_installed(self) -> List[Dict[str, Any]]:
         return self.installer.list_installed()

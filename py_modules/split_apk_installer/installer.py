@@ -9,6 +9,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .axml import extract_apk_metadata_from_path, extract_apk_metadata_from_zip
+
 ANDROID_COMPAT_TOOL = "lepton_armada"
 ANDROID_COMPAT_TOOL_DIR = "/usr/share/steam/compatibilitytools.d/lepton-armada"
 SUPPORTED_EXTENSIONS = (".xapk", ".apkm", ".apks", ".apk")
@@ -222,6 +224,77 @@ class SplitApkInstaller:
             json.dump(state, fh, indent=2)
         os.replace(tmp_path, self.state_file)
 
+    def list_storage_targets(self) -> List[Dict[str, Any]]:
+        """List available storage locations (Internal + mounted SD cards / removable drives)."""
+        targets: List[Dict[str, Any]] = []
+        seen_paths: set = set()
+
+        def _add_target(target_id: str, label: str, apps_dir: Path, probe_path: Path) -> None:
+            resolved = str(apps_dir)
+            if resolved in seen_paths:
+                return
+            seen_paths.add(resolved)
+            free_bytes = 0
+            total_bytes = 0
+            try:
+                usage = shutil.disk_usage(probe_path if probe_path.exists() else probe_path.parent)
+                free_bytes = usage.free
+                total_bytes = usage.total
+            except OSError:
+                pass
+            targets.append(
+                {
+                    "id": target_id,
+                    "label": label,
+                    "path": resolved,
+                    "freeBytes": free_bytes,
+                    "totalBytes": total_bytes,
+                }
+            )
+
+        # 1. Internal storage (default ~/Applications/Android)
+        home = Path(os.environ.get("HOME", str(Path.home())))
+        _add_target("internal", "Internal Storage", self.apps_root, home)
+
+        # 2. Mounted SD cards / removable media under /run/media/<user>/* (and /run/media/*)
+        user = os.environ.get("USER") or home.name
+        media_roots = [Path("/run/media") / user, Path("/run/media")]
+        for media_root in media_roots:
+            if not media_root.is_dir():
+                continue
+            try:
+                for mount in sorted(media_root.iterdir(), key=lambda p: p.name.lower()):
+                    if not mount.is_dir() or mount.name == user:
+                        continue
+                    # Only include writable mount points
+                    if not os.access(mount, os.W_OK):
+                        continue
+                    _add_target(
+                        f"sd:{mount.name}",
+                        f"SD / {mount.name}",
+                        mount / "Applications" / "Android",
+                        mount,
+                    )
+            except PermissionError:
+                pass
+
+        return targets
+
+    def _find_existing_app(self, package_name: str) -> Optional[Dict[str, Any]]:
+        """Find an already-installed app matching packageName or sanitized id."""
+        state = self._load_state()
+        pkg_id = _sanitize_package_dir(package_name)
+        if pkg_id in state and Path(state[pkg_id].get("baseApk", "")).is_file():
+            return state[pkg_id]
+        pkg_lower = package_name.lower()
+        for record in state.values():
+            if (
+                str(record.get("packageName", "")).lower() == pkg_lower
+                and Path(record.get("baseApk", "")).is_file()
+            ):
+                return record
+        return None
+
     def inspect_bundle(self, path_str: str) -> Dict[str, Any]:
         """Inspect a .xapk, .apkm, .apks, or .apk file and return metadata without installing."""
         bundle_path = Path(path_str)
@@ -244,19 +317,25 @@ class SplitApkInstaller:
             except zipfile.BadZipFile:
                 raise ValueError("Invalid APK: file is not a valid ZIP archive") from None
 
-            slug = _sanitize_package_dir(bundle_path.stem)
+            apk_meta = extract_apk_metadata_from_path(bundle_path)
+            package_name = apk_meta.get("package") or _sanitize_package_dir(bundle_path.stem)
+            app_name = apk_meta.get("label") or _friendly_name_from_path(bundle_path)
+            version = apk_meta.get("versionName") or apk_meta.get("versionCode") or ""
+            existing = self._find_existing_app(package_name)
+
             return {
                 "path": str(bundle_path),
                 "format": "apk",
-                "name": _friendly_name_from_path(bundle_path),
-                "packageName": slug,
-                "version": "",
+                "name": app_name,
+                "packageName": package_name,
+                "version": version,
                 "baseApk": bundle_path.name,
                 "splitApks": [],
                 "skippedSplits": [],
                 "obbFiles": [],
                 "totalSize": file_size,
                 "hasIcon": False,
+                "existingApp": existing,
             }
 
         try:
@@ -292,6 +371,15 @@ class SplitApkInstaller:
             raw_splits = [m for m in apk_members if m != base_member]
             kept_splits, skipped_splits = _filter_arm64_splits(raw_splits)
 
+            # Extract real package name, title, and version from base APK's AndroidManifest.xml
+            apk_meta = extract_apk_metadata_from_zip(zf, base_member)
+            if not package_name and apk_meta.get("package"):
+                package_name = apk_meta["package"]
+            if not app_name and apk_meta.get("label"):
+                app_name = apk_meta["label"]
+            if not version:
+                version = apk_meta.get("versionName") or apk_meta.get("versionCode") or ""
+
             obb_members = [n for n in names if n.lower().endswith(".obb")]
             has_icon = any(Path(n).name.lower() == "icon.png" for n in names)
 
@@ -302,6 +390,8 @@ class SplitApkInstaller:
 
             if not app_name:
                 app_name = _friendly_name_from_path(bundle_path)
+
+            existing = self._find_existing_app(str(package_name))
 
             return {
                 "path": str(bundle_path),
@@ -315,25 +405,43 @@ class SplitApkInstaller:
                 "obbFiles": obb_members,
                 "totalSize": file_size,
                 "hasIcon": has_icon,
+                "existingApp": existing,
             }
 
-    def install_bundle(self, path_str: str, custom_name: Optional[str] = None) -> Dict[str, Any]:
+    def install_bundle(
+        self,
+        path_str: str,
+        custom_name: Optional[str] = None,
+        storage_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Extract a split APK bundle (.xapk, .apkm, .apks) or standalone .apk into
-        ~/Applications/Android/<packageName>/ with base.apk, sanitized split APKs,
+        <storage_root>/<packageName>/ with base.apk, sanitized split APKs,
         .armada-apks manifest, and optional OBB files.
+        If the package is already installed, updates it in-place while preserving steamAppId.
         """
         info = self.inspect_bundle(path_str)
         bundle_path = Path(path_str)
-        package_dir_name = _sanitize_package_dir(info["packageName"])
+        existing = info.get("existingApp")
+        is_update = existing is not None
+        package_dir_name = existing["id"] if existing else _sanitize_package_dir(info["packageName"])
         app_name = (custom_name or info["name"]).strip() or info["name"]
 
-        self.apps_root.mkdir(parents=True, exist_ok=True)
-        dest_dir = self.apps_root / package_dir_name
+        if storage_root:
+            target_root = Path(storage_root)
+        elif existing and existing.get("installDir"):
+            target_root = Path(existing["installDir"]).parent
+        else:
+            target_root = self.apps_root
+
+        target_root.mkdir(parents=True, exist_ok=True)
+        dest_dir = target_root / package_dir_name
+        old_install_dir = Path(existing["installDir"]) if existing and existing.get("installDir") else None
+        moved_storage = bool(old_install_dir and old_install_dir.resolve() != dest_dir.resolve())
 
         # Stage in a sibling temporary directory on the same filesystem for atomic replacement
         staging_dir = Path(
-            tempfile.mkdtemp(prefix=f".staging_{package_dir_name}_", dir=str(self.apps_root))
+            tempfile.mkdtemp(prefix=f".staging_{package_dir_name}_", dir=str(target_root))
         )
         os.chmod(staging_dir, 0o755)
         try:
@@ -397,7 +505,7 @@ class SplitApkInstaller:
             # Atomically replace destination directory
             backup_dir = None
             if dest_dir.exists():
-                backup_dir = self.apps_root / f".backup_{package_dir_name}_{int(time.time())}"
+                backup_dir = target_root / f".backup_{package_dir_name}_{int(time.time())}"
                 os.replace(dest_dir, backup_dir)
             try:
                 os.replace(staging_dir, dest_dir)
@@ -412,9 +520,12 @@ class SplitApkInstaller:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
+        # If the user moved an existing app to a different storage drive, clean up the old directory
+        if moved_storage and old_install_dir and old_install_dir.is_dir():
+            shutil.rmtree(old_install_dir, ignore_errors=True)
+
         base_apk_path = dest_dir / "base.apk"
         state = self._load_state()
-        existing = state.get(package_dir_name, {})
         record = {
             "id": package_dir_name,
             "packageName": info["packageName"],
@@ -422,12 +533,13 @@ class SplitApkInstaller:
             "version": info["version"],
             "format": info["format"],
             "installDir": str(dest_dir),
+            "storageRoot": str(target_root),
             "baseApk": str(base_apk_path),
             "splitCount": len(installed_splits),
             "obbCount": len(installed_obbs),
             "skippedSplits": len(info["skippedSplits"]),
             "installedAt": int(time.time()),
-            "steamAppId": existing.get("steamAppId"),
+            "steamAppId": existing.get("steamAppId") if existing else None,
         }
         state[package_dir_name] = record
         self._save_state(state)
@@ -435,6 +547,8 @@ class SplitApkInstaller:
         return {
             "app": record,
             "launchSpec": self._make_launch_spec(record),
+            "isUpdate": is_update,
+            "movedStorage": moved_storage,
         }
 
     def _make_launch_spec(self, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -484,13 +598,22 @@ class SplitApkInstaller:
             return {"removed": False, "steamAppId": None}
 
         install_dir = Path(record["installDir"])
-        # Safety check: only delete directories inside apps_root
-        try:
-            install_dir.resolve().relative_to(self.apps_root.resolve())
-            if install_dir.is_dir():
-                shutil.rmtree(install_dir)
-        except ValueError:
-            pass
+        allowed_roots = [self.apps_root]
+        if record.get("storageRoot"):
+            allowed_roots.append(Path(record["storageRoot"]))
+        for target in self.list_storage_targets():
+            allowed_roots.append(Path(target["path"]))
+
+        # Safety check: only delete directories inside a known Applications/Android root
+        resolved_install = install_dir.resolve()
+        for root in allowed_roots:
+            try:
+                resolved_install.relative_to(root.resolve())
+                if install_dir.is_dir():
+                    shutil.rmtree(install_dir)
+                break
+            except ValueError:
+                continue
 
         self._save_state(state)
         return {"removed": True, "steamAppId": record.get("steamAppId")}
