@@ -1,17 +1,15 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { definePlugin, toaster } from "@decky/api";
+import { definePlugin, FileSelectionType, openFilePicker, toaster } from "@decky/api";
 import {
   ButtonItem,
-  DropdownItem,
   PanelSection,
   PanelSectionRow,
   staticClasses,
 } from "@decky/ui";
 import {
   FaAndroid,
-  FaArrowUp,
-  FaBoxOpen,
-  FaFolder,
+  FaCheck,
+  FaFolderOpen,
   FaHdd,
   FaPlay,
   FaPlus,
@@ -22,7 +20,6 @@ import {
   checkEnvironment,
   inspectBundle,
   installBundle,
-  listDirectory,
   listInstalled,
   listStorageTargets,
   saveSteamAppId,
@@ -31,7 +28,6 @@ import {
 import { addToSteam, launchShortcut, removeFromSteam } from "./steamShortcuts";
 import type {
   BundleInfo,
-  DirectoryListing,
   EnvironmentStatus,
   InstalledApp,
   StorageTarget,
@@ -46,24 +42,27 @@ function formatBytes(bytes: number): string {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
+// Persist selection across QAM close/reopen (e.g. while Decky's file picker is open)
+let persistedBundle: BundleInfo | null = null;
+let persistedStorage: string = "";
+
 const Content: React.FC = () => {
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [storageTargets, setStorageTargets] = useState<StorageTarget[]>([]);
-  const [selectedStorage, setSelectedStorage] = useState<string>("");
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
-  const [selectedBundle, setSelectedBundle] = useState<BundleInfo | null>(null);
+  const [selectedStorage, setSelectedStorageState] = useState<string>(persistedStorage);
+  const [selectedBundle, setSelectedBundleState] = useState<BundleInfo | null>(persistedBundle);
   const [installed, setInstalled] = useState<InstalledApp[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadDirectory = useCallback(async (path?: string | null) => {
-    setError(null);
-    try {
-      const data = await listDirectory(path ?? null);
-      setListing(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+  const setSelectedStorage = useCallback((path: string) => {
+    persistedStorage = path;
+    setSelectedStorageState(path);
+  }, []);
+
+  const setSelectedBundle = useCallback((bundle: BundleInfo | null) => {
+    persistedBundle = bundle;
+    setSelectedBundleState(bundle);
   }, []);
 
   const refreshInstalled = useCallback(async () => {
@@ -79,9 +78,11 @@ const Content: React.FC = () => {
     try {
       const targets = await listStorageTargets();
       setStorageTargets(targets);
-      setSelectedStorage((prev) =>
-        prev && targets.some((t) => t.path === prev) ? prev : targets[0]?.path || ""
-      );
+      if (!persistedStorage || !targets.some((t) => t.path === persistedStorage)) {
+        const fallback = targets[0]?.path || "";
+        persistedStorage = fallback;
+        setSelectedStorageState(fallback);
+      }
     } catch {
       // Best-effort storage discovery
     }
@@ -90,23 +91,36 @@ const Content: React.FC = () => {
   useEffect(() => {
     checkEnvironment().then(setEnv).catch(() => {});
     refreshStorage();
-    loadDirectory(null);
     refreshInstalled();
-  }, [loadDirectory, refreshInstalled, refreshStorage]);
+  }, [refreshInstalled, refreshStorage]);
 
-  const handleInspect = async (path: string) => {
-    setBusy("Inspecting archive...");
+  const handlePickFile = async () => {
     setError(null);
+    const startPath = env?.defaultBrowsePath || "/home";
     try {
-      const info = await inspectBundle(path);
+      const res = await openFilePicker(
+        FileSelectionType.FILE,
+        startPath,
+        true,
+        true,
+        undefined,
+        ["xapk", "apkm", "apks", "apk"],
+        false,
+        false
+      );
+      if (!res?.path) return;
+      setBusy("Inspecting archive...");
+      const info = await inspectBundle(res.path);
       setSelectedBundle(info);
-      // If updating an existing app, default storage to where it is currently installed
       if (info.existingApp?.storageRoot) {
         setSelectedStorage(info.existingApp.storageRoot);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setSelectedBundle(null);
+      // User cancelling the file picker may reject; ignore empty/cancel errors
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg && !msg.toLowerCase().includes("cancel")) {
+        setError(msg);
+      }
     } finally {
       setBusy(null);
     }
@@ -126,11 +140,9 @@ const Content: React.FC = () => {
 
       let appid: number;
       if (result.movedStorage && result.app.steamAppId) {
-        // Path changed to a different drive: replace old shortcut with new path
         removeFromSteam(result.app.steamAppId);
         appid = await addToSteam(result.launchSpec, null);
       } else {
-        // Reuse existing steamAppId on update so no duplicate non-Steam game is created
         appid = await addToSteam(result.launchSpec, result.app.steamAppId);
       }
       await saveSteamAppId(result.app.id, appid);
@@ -206,11 +218,6 @@ const Content: React.FC = () => {
     }
   };
 
-  const storageOptions = storageTargets.map((t) => ({
-    data: t.path,
-    label: `${t.label} (${formatBytes(t.freeBytes)} free)`,
-  }));
-
   return (
     <div>
       {env && !env.leptonAvailable && (
@@ -242,22 +249,59 @@ const Content: React.FC = () => {
         </PanelSection>
       )}
 
-      {storageOptions.length > 0 && (
+      <PanelSection title="Install Split APK">
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={Boolean(busy)} onClick={handlePickFile}>
+            <FaFolderOpen style={{ marginRight: "6px" }} />
+            Choose .xapk / .apkm / .apks / .apk
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+
+      {storageTargets.length > 0 && (
         <PanelSection title="Install Location">
-          <PanelSectionRow>
-            <DropdownItem
-              label={
-                <span>
-                  <FaHdd style={{ marginRight: "6px" }} />
-                  Storage
-                </span>
-              }
-              rgOptions={storageOptions}
-              selectedOption={selectedStorage}
-              disabled={Boolean(busy)}
-              onChange={(option) => setSelectedStorage(String(option.data))}
-            />
-          </PanelSectionRow>
+          {storageTargets.map((target) => {
+            const isSelected = selectedStorage === target.path;
+            return (
+              <PanelSectionRow key={target.path}>
+                <ButtonItem
+                  layout="below"
+                  disabled={Boolean(busy)}
+                  onClick={() => setSelectedStorage(target.path)}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      width: "100%",
+                      gap: "8px",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {isSelected ? (
+                        <FaCheck style={{ marginRight: "6px", color: "#34d399", flexShrink: 0 }} />
+                      ) : (
+                        <FaHdd style={{ marginRight: "6px", opacity: 0.6, flexShrink: 0 }} />
+                      )}
+                      {target.label}
+                    </span>
+                    <span style={{ fontSize: "11px", opacity: 0.75, flexShrink: 0 }}>
+                      {formatBytes(target.freeBytes)} free
+                    </span>
+                  </div>
+                </ButtonItem>
+              </PanelSectionRow>
+            );
+          })}
         </PanelSection>
       )}
 
@@ -321,108 +365,13 @@ const Content: React.FC = () => {
         </PanelSection>
       )}
 
-      <PanelSection title="Browse Split APKs">
-        {listing && (
-          <>
-            <PanelSectionRow>
-              <div
-                style={{
-                  fontSize: "11px",
-                  opacity: 0.75,
-                  wordBreak: "break-all",
-                  marginBottom: "4px",
-                }}
-              >
-                {listing.currentPath}
-              </div>
-            </PanelSectionRow>
-
-            {listing.quickPaths.length > 0 && (
-              <PanelSectionRow>
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", width: "100%" }}>
-                  {listing.quickPaths.map((qp) => (
-                    <ButtonItem
-                      key={qp.path}
-                      layout="inline"
-                      disabled={Boolean(busy)}
-                      onClick={() => loadDirectory(qp.path)}
-                    >
-                      {qp.label}
-                    </ButtonItem>
-                  ))}
-                </div>
-              </PanelSectionRow>
-            )}
-
-            {listing.parentPath && (
-              <PanelSectionRow>
-                <ButtonItem
-                  layout="below"
-                  disabled={Boolean(busy)}
-                  onClick={() => loadDirectory(listing.parentPath)}
-                >
-                  <FaArrowUp style={{ marginRight: "6px" }} />
-                  Parent Folder
-                </ButtonItem>
-              </PanelSectionRow>
-            )}
-
-            {listing.entries.length === 0 ? (
-              <PanelSectionRow>
-                <div style={{ fontSize: "12px", opacity: 0.7 }}>
-                  No .xapk, .apkm, .apks, or .apk files in this folder.
-                </div>
-              </PanelSectionRow>
-            ) : (
-              listing.entries.map((entry) => (
-                <PanelSectionRow key={entry.path}>
-                  <ButtonItem
-                    layout="below"
-                    disabled={Boolean(busy)}
-                    onClick={() =>
-                      entry.isDir ? loadDirectory(entry.path) : handleInspect(entry.path)
-                    }
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        width: "100%",
-                        gap: "8px",
-                      }}
-                    >
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {entry.isDir ? (
-                          <FaFolder style={{ marginRight: "6px", color: "#fbbf24" }} />
-                        ) : (
-                          <FaBoxOpen style={{ marginRight: "6px", color: "#34d399" }} />
-                        )}
-                        {entry.name}
-                      </span>
-                      {!entry.isDir && (
-                        <span style={{ fontSize: "11px", opacity: 0.7, flexShrink: 0 }}>
-                          {formatBytes(entry.size)}
-                        </span>
-                      )}
-                    </div>
-                  </ButtonItem>
-                </PanelSectionRow>
-              ))
-            )}
-          </>
-        )}
-      </PanelSection>
-
       <PanelSection title={`Installed (${installed.length})`}>
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={Boolean(busy)} onClick={refreshInstalled}>
+          <ButtonItem
+            layout="below"
+            disabled={Boolean(busy)}
+            onClick={() => Promise.all([refreshInstalled(), refreshStorage()])}
+          >
             <FaSync style={{ marginRight: "6px" }} />
             Refresh List
           </ButtonItem>
@@ -450,7 +399,11 @@ const Content: React.FC = () => {
               </PanelSectionRow>
               <PanelSectionRow>
                 {app.steamAppId ? (
-                  <ButtonItem layout="below" disabled={Boolean(busy)} onClick={() => handleLaunch(app)}>
+                  <ButtonItem
+                    layout="below"
+                    disabled={Boolean(busy)}
+                    onClick={() => handleLaunch(app)}
+                  >
                     <FaPlay style={{ marginRight: "6px" }} />
                     Launch {app.name}
                   </ButtonItem>

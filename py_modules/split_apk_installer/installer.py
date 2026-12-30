@@ -199,12 +199,15 @@ class SplitApkInstaller:
 
     def check_environment(self) -> Dict[str, Any]:
         """Check whether ArmadaOS Lepton compatibility tool is present."""
+        home = Path(os.environ.get("HOME", str(Path.home())))
+        downloads = home / "Downloads"
         lepton_available = os.path.isdir(self.compat_tool_dir)
         return {
             "leptonAvailable": lepton_available,
             "compatTool": ANDROID_COMPAT_TOOL,
             "compatToolDir": self.compat_tool_dir,
             "appsRoot": str(self.apps_root),
+            "defaultBrowsePath": str(downloads if downloads.is_dir() else home),
         }
 
     def _load_state(self) -> Dict[str, Dict[str, Any]]:
@@ -225,19 +228,28 @@ class SplitApkInstaller:
         os.replace(tmp_path, self.state_file)
 
     def list_storage_targets(self) -> List[Dict[str, Any]]:
-        """List available storage locations (Internal + mounted SD cards / removable drives)."""
+        """List available storage locations (Internal + deduplicated mounted SD cards)."""
         targets: List[Dict[str, Any]] = []
-        seen_paths: set = set()
+        seen_devs: set = set()
+        seen_realpaths: set = set()
 
         def _add_target(target_id: str, label: str, apps_dir: Path, probe_path: Path) -> None:
-            resolved = str(apps_dir)
-            if resolved in seen_paths:
+            real_probe = os.path.realpath(str(probe_path))
+            if real_probe in seen_realpaths:
                 return
-            seen_paths.add(resolved)
+            try:
+                dev = os.stat(real_probe).st_dev
+            except OSError:
+                return
+            if dev in seen_devs:
+                return
+            seen_devs.add(dev)
+            seen_realpaths.add(real_probe)
+
             free_bytes = 0
             total_bytes = 0
             try:
-                usage = shutil.disk_usage(probe_path if probe_path.exists() else probe_path.parent)
+                usage = shutil.disk_usage(real_probe)
                 free_bytes = usage.free
                 total_bytes = usage.total
             except OSError:
@@ -246,7 +258,7 @@ class SplitApkInstaller:
                 {
                     "id": target_id,
                     "label": label,
-                    "path": resolved,
+                    "path": str(apps_dir),
                     "freeBytes": free_bytes,
                     "totalBytes": total_bytes,
                 }
@@ -256,7 +268,7 @@ class SplitApkInstaller:
         home = Path(os.environ.get("HOME", str(Path.home())))
         _add_target("internal", "Internal Storage", self.apps_root, home)
 
-        # 2. Mounted SD cards / removable media under /run/media/<user>/* (and /run/media/*)
+        # 2. Mounted SD cards / removable media under /run/media/<user>/* first, then /run/media/*
         user = os.environ.get("USER") or home.name
         media_roots = [Path("/run/media") / user, Path("/run/media")]
         for media_root in media_roots:
@@ -266,7 +278,6 @@ class SplitApkInstaller:
                 for mount in sorted(media_root.iterdir(), key=lambda p: p.name.lower()):
                     if not mount.is_dir() or mount.name == user:
                         continue
-                    # Only include writable mount points
                     if not os.access(mount, os.W_OK):
                         continue
                     _add_target(

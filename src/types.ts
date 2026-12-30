@@ -3,6 +3,7 @@ export interface EnvironmentStatus {
   compatTool: string;
   compatToolDir: string;
   appsRoot: string;
+  defaultBrowsePath?: string;
 }
 
 export interface DirectoryEntry {
