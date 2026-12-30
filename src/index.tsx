@@ -1,19 +1,28 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { definePlugin, FileSelectionType, openFilePicker, toaster } from "@decky/api";
 import {
-  ButtonItem,
+  ConfirmModal,
+  DialogButton,
+  DialogButtonPrimary,
+  Focusable,
   PanelSection,
   PanelSectionRow,
+  showModal,
+  Spinner,
   staticClasses,
+  TextField,
 } from "@decky/ui";
 import {
   FaAndroid,
-  FaCheck,
+  FaCheckCircle,
+  FaExclamationTriangle,
   FaFolderOpen,
   FaHdd,
   FaPlay,
   FaPlus,
+  FaSdCard,
   FaSync,
+  FaTimes,
   FaTrash,
 } from "react-icons/fa";
 import {
@@ -33,6 +42,8 @@ import type {
   StorageTarget,
 } from "./types";
 
+type TabId = "install" | "library";
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
@@ -42,18 +53,53 @@ function formatBytes(bytes: number): string {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
-// Persist selection across QAM close/reopen (e.g. while Decky's file picker is open)
+function storageBadgeForApp(app: InstalledApp, targets: StorageTarget[]): string {
+  const root = app.storageRoot || "";
+  const match = targets.find((t) => t.path === root);
+  if (match) return match.id === "internal" ? "Internal" : match.label;
+  if (root.includes("/run/media/")) return "SD Card";
+  return "Internal";
+}
+
+// Persist UI state across QAM close/reopen (e.g. while Decky's file picker is open)
+let persistedTab: TabId = "install";
 let persistedBundle: BundleInfo | null = null;
+let persistedCustomName: string = "";
 let persistedStorage: string = "";
 
+const chipStyle: React.CSSProperties = {
+  display: "inline-block",
+  padding: "2px 6px",
+  borderRadius: "4px",
+  fontSize: "11px",
+  backgroundColor: "rgba(255, 255, 255, 0.08)",
+  color: "#d1d5db",
+};
+
+const cardStyle: React.CSSProperties = {
+  backgroundColor: "rgba(255, 255, 255, 0.05)",
+  border: "1px solid rgba(255, 255, 255, 0.08)",
+  borderRadius: "8px",
+  padding: "10px 12px",
+  width: "100%",
+  boxSizing: "border-box",
+};
+
 const Content: React.FC = () => {
+  const [tab, setTabState] = useState<TabId>(persistedTab);
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [storageTargets, setStorageTargets] = useState<StorageTarget[]>([]);
   const [selectedStorage, setSelectedStorageState] = useState<string>(persistedStorage);
   const [selectedBundle, setSelectedBundleState] = useState<BundleInfo | null>(persistedBundle);
+  const [customName, setCustomNameState] = useState<string>(persistedCustomName);
   const [installed, setInstalled] = useState<InstalledApp[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const setTab = useCallback((next: TabId) => {
+    persistedTab = next;
+    setTabState(next);
+  }, []);
 
   const setSelectedStorage = useCallback((path: string) => {
     persistedStorage = path;
@@ -63,6 +109,14 @@ const Content: React.FC = () => {
   const setSelectedBundle = useCallback((bundle: BundleInfo | null) => {
     persistedBundle = bundle;
     setSelectedBundleState(bundle);
+    const name = bundle?.name || "";
+    persistedCustomName = name;
+    setCustomNameState(name);
+  }, []);
+
+  const setCustomName = useCallback((name: string) => {
+    persistedCustomName = name;
+    setCustomNameState(name);
   }, []);
 
   const refreshInstalled = useCallback(async () => {
@@ -109,14 +163,14 @@ const Content: React.FC = () => {
         false
       );
       if (!res?.path) return;
-      setBusy("Inspecting archive...");
+      setBusy("Inspecting package...");
       const info = await inspectBundle(res.path);
       setSelectedBundle(info);
       if (info.existingApp?.storageRoot) {
         setSelectedStorage(info.existingApp.storageRoot);
       }
+      setTab("install");
     } catch (err) {
-      // User cancelling the file picker may reject; ignore empty/cancel errors
       const msg = err instanceof Error ? err.message : String(err);
       if (msg && !msg.toLowerCase().includes("cancel")) {
         setError(msg);
@@ -129,12 +183,13 @@ const Content: React.FC = () => {
   const handleInstall = async () => {
     if (!selectedBundle) return;
     const isUpdate = Boolean(selectedBundle.existingApp);
-    setBusy(`${isUpdate ? "Updating" : "Installing"} ${selectedBundle.name}...`);
+    const finalName = customName.trim() || selectedBundle.name;
+    setBusy(`${isUpdate ? "Updating" : "Installing"} ${finalName}...`);
     setError(null);
     try {
       const result = await installBundle(
         selectedBundle.path,
-        selectedBundle.name,
+        finalName,
         selectedStorage || null
       );
 
@@ -148,18 +203,19 @@ const Content: React.FC = () => {
       await saveSteamAppId(result.app.id, appid);
 
       toaster.toast({
-        title: result.isUpdate ? "Updated in Lepton" : "Installed to Lepton",
+        title: result.isUpdate ? "App Updated" : "Installed to Lepton",
         body: result.isUpdate
-          ? `${result.app.name} updated in place (${result.app.splitCount} splits)`
-          : `${result.app.name} added to Steam (${result.app.splitCount} splits)`,
+          ? `${result.app.name} updated in place`
+          : `${result.app.name} added to Steam`,
       });
       setSelectedBundle(null);
       await Promise.all([refreshInstalled(), refreshStorage()]);
+      setTab("library");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       toaster.toast({
-        title: isUpdate ? "Update failed" : "Install failed",
+        title: isUpdate ? "Update Failed" : "Install Failed",
         body: msg,
       });
     } finally {
@@ -175,7 +231,7 @@ const Content: React.FC = () => {
       const appid = await addToSteam(app.launchSpec, null);
       await saveSteamAppId(app.id, appid);
       toaster.toast({
-        title: "Shortcut created",
+        title: "Shortcut Created",
         body: `${app.name} configured with Lepton`,
       });
       await refreshInstalled();
@@ -188,7 +244,7 @@ const Content: React.FC = () => {
 
   const handleLaunch = (app: InstalledApp) => {
     if (!app.steamAppId) {
-      setError("No Steam shortcut yet. Use 'Add to Steam' first.");
+      setError("No Steam shortcut yet. Click 'Add to Steam' first.");
       return;
     }
     try {
@@ -198,7 +254,7 @@ const Content: React.FC = () => {
     }
   };
 
-  const handleUninstall = async (app: InstalledApp) => {
+  const executeUninstall = async (app: InstalledApp) => {
     setBusy(`Removing ${app.name}...`);
     setError(null);
     try {
@@ -218,220 +274,519 @@ const Content: React.FC = () => {
     }
   };
 
+  const confirmUninstall = (app: InstalledApp) => {
+    showModal(
+      <ConfirmModal
+        strTitle={`Uninstall ${app.name}?`}
+        strDescription={`This will delete the extracted APK files (${app.packageName}) and remove its Steam shortcut.`}
+        strOKButtonText="Uninstall"
+        strCancelButtonText="Cancel"
+        bDestructiveWarning={true}
+        onOK={() => {
+          executeUninstall(app);
+        }}
+      />
+    );
+  };
+
   return (
-    <div>
+    <div style={{ paddingBottom: "12px" }}>
+      {/* Top Tab Switcher */}
+      <PanelSection>
+        <PanelSectionRow>
+          <Focusable
+            flow-children="horizontal"
+            style={{ display: "flex", gap: "8px", width: "100%" }}
+          >
+            <DialogButton
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: "8px 6px",
+                fontSize: "13px",
+                fontWeight: tab === "install" ? 600 : 400,
+                backgroundColor:
+                  tab === "install" ? "rgba(59, 130, 246, 0.35)" : "rgba(255, 255, 255, 0.08)",
+                border:
+                  tab === "install"
+                    ? "1px solid rgba(96, 165, 250, 0.7)"
+                    : "1px solid transparent",
+              }}
+              onClick={() => setTab("install")}
+            >
+              Install
+            </DialogButton>
+            <DialogButton
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: "8px 6px",
+                fontSize: "13px",
+                fontWeight: tab === "library" ? 600 : 400,
+                backgroundColor:
+                  tab === "library" ? "rgba(59, 130, 246, 0.35)" : "rgba(255, 255, 255, 0.08)",
+                border:
+                  tab === "library"
+                    ? "1px solid rgba(96, 165, 250, 0.7)"
+                    : "1px solid transparent",
+              }}
+              onClick={() => setTab("library")}
+            >
+              Installed ({installed.length})
+            </DialogButton>
+          </Focusable>
+        </PanelSectionRow>
+      </PanelSection>
+
+      {/* Environment Warning */}
       {env && !env.leptonAvailable && (
-        <PanelSection title="Warning">
+        <PanelSection>
           <PanelSectionRow>
-            <div style={{ fontSize: "12px", color: "#f59e0b" }}>
-              ArmadaOS Lepton tool not found at {env.compatToolDir}. Make sure you are running
-              ArmadaOS with Lepton installed.
+            <div
+              style={{
+                ...cardStyle,
+                borderColor: "rgba(245, 158, 11, 0.5)",
+                backgroundColor: "rgba(245, 158, 11, 0.12)",
+                fontSize: "12px",
+                color: "#fcd34d",
+                display: "flex",
+                gap: "8px",
+                alignItems: "flex-start",
+              }}
+            >
+              <FaExclamationTriangle style={{ marginTop: "2px", flexShrink: 0 }} />
+              <span>Lepton not detected at {env.compatToolDir}.</span>
             </div>
           </PanelSectionRow>
         </PanelSection>
       )}
 
-      {error && (
-        <PanelSection title="Error">
+      {/* Busy Indicator */}
+      {busy && (
+        <PanelSection>
           <PanelSectionRow>
-            <div style={{ fontSize: "12px", color: "#ef4444", wordBreak: "break-word" }}>
+            <div
+              style={{
+                ...cardStyle,
+                borderColor: "rgba(96, 165, 250, 0.45)",
+                backgroundColor: "rgba(59, 130, 246, 0.12)",
+                display: "flex",
+                alignItems: "center",
+                gap: "10px",
+                fontSize: "12px",
+                color: "#93c5fd",
+              }}
+            >
+              <Spinner style={{ width: "16px", height: "16px", flexShrink: 0 }} />
+              <span>{busy}</span>
+            </div>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
+      {/* Error Banner */}
+      {error && (
+        <PanelSection>
+          <PanelSectionRow>
+            <div
+              style={{
+                ...cardStyle,
+                borderColor: "rgba(239, 68, 68, 0.5)",
+                backgroundColor: "rgba(239, 68, 68, 0.12)",
+                fontSize: "12px",
+                color: "#fca5a5",
+                wordBreak: "break-word",
+              }}
+            >
               {error}
             </div>
           </PanelSectionRow>
         </PanelSection>
       )}
 
-      {busy && (
-        <PanelSection>
-          <PanelSectionRow>
-            <div style={{ fontSize: "13px", color: "#60a5fa" }}>{busy}</div>
-          </PanelSectionRow>
-        </PanelSection>
+      {/* INSTALL TAB */}
+      {tab === "install" && (
+        <>
+          <PanelSection title="Package">
+            <PanelSectionRow>
+              <DialogButton
+                disabled={Boolean(busy)}
+                onClick={handlePickFile}
+                style={{
+                  width: "100%",
+                  padding: "10px 12px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "8px",
+                  fontSize: "13px",
+                }}
+              >
+                <FaFolderOpen />
+                <span>{selectedBundle ? "Choose Different File" : "Choose APK / XAPK / APKM / APKS"}</span>
+              </DialogButton>
+            </PanelSectionRow>
+
+            {selectedBundle && (
+              <>
+                <PanelSectionRow>
+                  <div style={cardStyle}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "6px",
+                        marginBottom: "4px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          fontSize: "13px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {customName.trim() || selectedBundle.name}
+                      </span>
+                      <span
+                        style={{
+                          ...chipStyle,
+                          flexShrink: 0,
+                          fontWeight: 600,
+                          backgroundColor: selectedBundle.existingApp
+                            ? "rgba(16, 185, 129, 0.25)"
+                            : "rgba(59, 130, 246, 0.25)",
+                          color: selectedBundle.existingApp ? "#6ee7b7" : "#93c5fd",
+                        }}
+                      >
+                        {selectedBundle.existingApp ? "UPDATE" : "NEW"}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: "11px",
+                        opacity: 0.72,
+                        wordBreak: "break-all",
+                        marginBottom: "8px",
+                      }}
+                    >
+                      {selectedBundle.packageName}
+                      {selectedBundle.version ? ` • v${selectedBundle.version}` : ""}
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
+                      <span style={chipStyle}>.{selectedBundle.format}</span>
+                      <span style={chipStyle}>{formatBytes(selectedBundle.totalSize)}</span>
+                      <span style={chipStyle}>{selectedBundle.splitApks.length} splits</span>
+                      {selectedBundle.obbFiles.length > 0 && (
+                        <span style={chipStyle}>{selectedBundle.obbFiles.length} OBB</span>
+                      )}
+                      {selectedBundle.skippedSplits.length > 0 && (
+                        <span style={chipStyle}>
+                          {selectedBundle.skippedSplits.length} non-ARM64 skipped
+                        </span>
+                      )}
+                    </div>
+
+                    {selectedBundle.existingApp && (
+                      <div style={{ fontSize: "11px", color: "#6ee7b7", marginTop: "8px" }}>
+                        Replaces existing install
+                        {selectedBundle.existingApp.version
+                          ? ` (v${selectedBundle.existingApp.version})`
+                          : ""}{" "}
+                        and keeps your Steam shortcut.
+                      </div>
+                    )}
+                  </div>
+                </PanelSectionRow>
+
+                <PanelSectionRow>
+                  <TextField
+                    label="Steam Shortcut Name"
+                    value={customName}
+                    disabled={Boolean(busy)}
+                    onChange={(e) => setCustomName(e.target.value)}
+                  />
+                </PanelSectionRow>
+
+                <PanelSectionRow>
+                  <Focusable
+                    flow-children="horizontal"
+                    style={{ display: "flex", gap: "8px", width: "100%" }}
+                  >
+                    <DialogButtonPrimary
+                      disabled={Boolean(busy)}
+                      onClick={handleInstall}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        padding: "9px 8px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: "6px",
+                        fontSize: "13px",
+                      }}
+                    >
+                      {selectedBundle.existingApp ? <FaSync /> : <FaPlus />}
+                      <span>{selectedBundle.existingApp ? "Update App" : "Install"}</span>
+                    </DialogButtonPrimary>
+                    <DialogButton
+                      disabled={Boolean(busy)}
+                      onClick={() => setSelectedBundle(null)}
+                      style={{
+                        width: "44px",
+                        minWidth: "44px",
+                        padding: "9px 0",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <FaTimes />
+                    </DialogButton>
+                  </Focusable>
+                </PanelSectionRow>
+              </>
+            )}
+          </PanelSection>
+
+          {storageTargets.length > 0 && (
+            <PanelSection title="Install Location">
+              {storageTargets.map((target) => {
+                const isSelected = selectedStorage === target.path;
+                const usedRatio =
+                  target.totalBytes > 0
+                    ? Math.min(1, Math.max(0, (target.totalBytes - target.freeBytes) / target.totalBytes))
+                    : 0;
+                const isSd = target.id !== "internal";
+
+                return (
+                  <PanelSectionRow key={target.path}>
+                    <DialogButton
+                      disabled={Boolean(busy)}
+                      onClick={() => setSelectedStorage(target.path)}
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        textAlign: "left",
+                        backgroundColor: isSelected
+                          ? "rgba(16, 185, 129, 0.16)"
+                          : "rgba(255, 255, 255, 0.05)",
+                        border: isSelected
+                          ? "1px solid rgba(52, 211, 153, 0.65)"
+                          : "1px solid rgba(255, 255, 255, 0.08)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "8px",
+                          marginBottom: "5px",
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            fontSize: "12px",
+                            fontWeight: isSelected ? 600 : 400,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {isSelected ? (
+                            <FaCheckCircle style={{ color: "#34d399", flexShrink: 0 }} />
+                          ) : isSd ? (
+                            <FaSdCard style={{ opacity: 0.7, flexShrink: 0 }} />
+                          ) : (
+                            <FaHdd style={{ opacity: 0.7, flexShrink: 0 }} />
+                          )}
+                          <span>{target.label}</span>
+                        </span>
+                        <span style={{ fontSize: "11px", opacity: 0.8, flexShrink: 0 }}>
+                          {formatBytes(target.freeBytes)} free
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          height: "4px",
+                          width: "100%",
+                          borderRadius: "2px",
+                          backgroundColor: "rgba(255, 255, 255, 0.12)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: "100%",
+                            width: `${Math.round(usedRatio * 100)}%`,
+                            backgroundColor:
+                              usedRatio > 0.9 ? "#ef4444" : isSelected ? "#34d399" : "#60a5fa",
+                          }}
+                        />
+                      </div>
+                    </DialogButton>
+                  </PanelSectionRow>
+                );
+              })}
+            </PanelSection>
+          )}
+        </>
       )}
 
-      <PanelSection title="Install Split APK">
-        <PanelSectionRow>
-          <ButtonItem layout="below" disabled={Boolean(busy)} onClick={handlePickFile}>
-            <FaFolderOpen style={{ marginRight: "6px" }} />
-            Choose .xapk / .apkm / .apks / .apk
-          </ButtonItem>
-        </PanelSectionRow>
-      </PanelSection>
-
-      {storageTargets.length > 0 && (
-        <PanelSection title="Install Location">
-          {storageTargets.map((target) => {
-            const isSelected = selectedStorage === target.path;
-            return (
-              <PanelSectionRow key={target.path}>
-                <ButtonItem
-                  layout="below"
-                  disabled={Boolean(busy)}
-                  onClick={() => setSelectedStorage(target.path)}
+      {/* INSTALLED / LIBRARY TAB */}
+      {tab === "library" && (
+        <PanelSection title={`Installed Apps (${installed.length})`}>
+          {installed.length === 0 ? (
+            <PanelSectionRow>
+              <div style={{ ...cardStyle, textAlign: "center", padding: "16px 12px" }}>
+                <div style={{ fontSize: "12px", opacity: 0.75, marginBottom: "10px" }}>
+                  No Android apps installed yet.
+                </div>
+                <DialogButton
+                  onClick={() => setTab("install")}
+                  style={{ width: "100%", padding: "8px" }}
                 >
+                  Install a Package
+                </DialogButton>
+              </div>
+            </PanelSectionRow>
+          ) : (
+            installed.map((app) => (
+              <PanelSectionRow key={app.id}>
+                <div style={cardStyle}>
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      width: "100%",
-                      gap: "8px",
+                      gap: "6px",
+                      marginBottom: "2px",
                     }}
                   >
                     <span
                       style={{
-                        display: "flex",
-                        alignItems: "center",
+                        fontWeight: 700,
+                        fontSize: "13px",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {isSelected ? (
-                        <FaCheck style={{ marginRight: "6px", color: "#34d399", flexShrink: 0 }} />
-                      ) : (
-                        <FaHdd style={{ marginRight: "6px", opacity: 0.6, flexShrink: 0 }} />
-                      )}
-                      {target.label}
+                      {app.name}
                     </span>
-                    <span style={{ fontSize: "11px", opacity: 0.75, flexShrink: 0 }}>
-                      {formatBytes(target.freeBytes)} free
+                    <span style={{ ...chipStyle, flexShrink: 0 }}>
+                      {storageBadgeForApp(app, storageTargets)}
                     </span>
                   </div>
-                </ButtonItem>
-              </PanelSectionRow>
-            );
-          })}
-        </PanelSection>
-      )}
 
-      {selectedBundle && (
-        <PanelSection title={selectedBundle.existingApp ? "Ready to Update" : "Ready to Install"}>
-          <PanelSectionRow>
-            <div style={{ fontSize: "12px", lineHeight: 1.5 }}>
-              <div>
-                <strong>{selectedBundle.name}</strong>
-              </div>
-              <div style={{ opacity: 0.8 }}>{selectedBundle.packageName}</div>
-              {selectedBundle.existingApp && (
-                <div style={{ color: "#34d399" }}>
-                  Already installed
-                  {selectedBundle.existingApp.version
-                    ? ` (v${selectedBundle.existingApp.version})`
-                    : ""}
-                  {" — will update without creating a duplicate Steam shortcut"}
-                </div>
-              )}
-              <div style={{ opacity: 0.8 }}>
-                Format: .{selectedBundle.format}
-                {selectedBundle.version ? ` • v${selectedBundle.version}` : ""} •{" "}
-                {formatBytes(selectedBundle.totalSize)}
-              </div>
-              <div style={{ opacity: 0.8 }}>
-                Splits: {selectedBundle.splitApks.length}
-                {selectedBundle.obbFiles.length > 0
-                  ? ` • OBBs: ${selectedBundle.obbFiles.length}`
-                  : ""}
-                {selectedBundle.skippedSplits.length > 0
-                  ? ` • Skipped non-ARM64: ${selectedBundle.skippedSplits.length}`
-                  : ""}
-              </div>
-            </div>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ButtonItem layout="below" disabled={Boolean(busy)} onClick={handleInstall}>
-              {selectedBundle.existingApp ? (
-                <>
-                  <FaSync style={{ marginRight: "6px" }} />
-                  Update App (Keep Shortcut)
-                </>
-              ) : (
-                <>
-                  <FaPlus style={{ marginRight: "6px" }} />
-                  Install &amp; Add to Steam
-                </>
-              )}
-            </ButtonItem>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ButtonItem
-              layout="below"
-              disabled={Boolean(busy)}
-              onClick={() => setSelectedBundle(null)}
-            >
-              Cancel
-            </ButtonItem>
-          </PanelSectionRow>
-        </PanelSection>
-      )}
-
-      <PanelSection title={`Installed (${installed.length})`}>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={Boolean(busy)}
-            onClick={() => Promise.all([refreshInstalled(), refreshStorage()])}
-          >
-            <FaSync style={{ marginRight: "6px" }} />
-            Refresh List
-          </ButtonItem>
-        </PanelSectionRow>
-
-        {installed.length === 0 ? (
-          <PanelSectionRow>
-            <div style={{ fontSize: "12px", opacity: 0.7 }}>
-              No split APK apps installed yet.
-            </div>
-          </PanelSectionRow>
-        ) : (
-          installed.map((app) => (
-            <React.Fragment key={app.id}>
-              <PanelSectionRow>
-                <div style={{ fontSize: "12px", lineHeight: 1.4 }}>
-                  <div>
-                    <strong>{app.name}</strong>
-                  </div>
-                  <div style={{ opacity: 0.75 }}>
-                    {app.packageName} • {app.splitCount} splits
+                  <div
+                    style={{
+                      fontSize: "11px",
+                      opacity: 0.7,
+                      marginBottom: "8px",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {app.packageName}
+                    {app.version ? ` • v${app.version}` : ""} • {app.splitCount} splits
                     {app.obbCount > 0 ? ` • ${app.obbCount} OBB` : ""}
                   </div>
+
+                  <Focusable
+                    flow-children="horizontal"
+                    style={{ display: "flex", gap: "6px", width: "100%" }}
+                  >
+                    {app.steamAppId ? (
+                      <DialogButtonPrimary
+                        disabled={Boolean(busy)}
+                        onClick={() => handleLaunch(app)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          padding: "7px 8px",
+                          fontSize: "12px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "6px",
+                        }}
+                      >
+                        <FaPlay />
+                        <span>Launch</span>
+                      </DialogButtonPrimary>
+                    ) : (
+                      <DialogButton
+                        disabled={Boolean(busy)}
+                        onClick={() => handleReaddShortcut(app)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          padding: "7px 8px",
+                          fontSize: "12px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "6px",
+                        }}
+                      >
+                        <FaPlus />
+                        <span>Add to Steam</span>
+                      </DialogButton>
+                    )}
+
+                    <DialogButton
+                      disabled={Boolean(busy)}
+                      onClick={() => confirmUninstall(app)}
+                      style={{
+                        width: "40px",
+                        minWidth: "40px",
+                        padding: "7px 0",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        color: "#fca5a5",
+                      }}
+                    >
+                      <FaTrash />
+                    </DialogButton>
+                  </Focusable>
                 </div>
               </PanelSectionRow>
-              <PanelSectionRow>
-                {app.steamAppId ? (
-                  <ButtonItem
-                    layout="below"
-                    disabled={Boolean(busy)}
-                    onClick={() => handleLaunch(app)}
-                  >
-                    <FaPlay style={{ marginRight: "6px" }} />
-                    Launch {app.name}
-                  </ButtonItem>
-                ) : (
-                  <ButtonItem
-                    layout="below"
-                    disabled={Boolean(busy)}
-                    onClick={() => handleReaddShortcut(app)}
-                  >
-                    <FaPlus style={{ marginRight: "6px" }} />
-                    Add to Steam
-                  </ButtonItem>
-                )}
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ButtonItem
-                  layout="below"
-                  disabled={Boolean(busy)}
-                  onClick={() => handleUninstall(app)}
-                >
-                  <FaTrash style={{ marginRight: "6px" }} />
-                  Uninstall
-                </ButtonItem>
-              </PanelSectionRow>
-            </React.Fragment>
-          ))
-        )}
-      </PanelSection>
+            ))
+          )}
+
+          <PanelSectionRow>
+            <DialogButton
+              disabled={Boolean(busy)}
+              onClick={() => Promise.all([refreshInstalled(), refreshStorage()])}
+              style={{
+                width: "100%",
+                padding: "7px",
+                fontSize: "12px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "6px",
+              }}
+            >
+              <FaSync />
+              <span>Refresh</span>
+            </DialogButton>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
     </div>
   );
 };
