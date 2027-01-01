@@ -17,6 +17,7 @@ import {
   FaCheckCircle,
   FaExclamationTriangle,
   FaFolderOpen,
+  FaGamepad,
   FaHdd,
   FaPlay,
   FaPlus,
@@ -33,6 +34,7 @@ import {
   listInstalled,
   listStorageTargets,
   saveSteamAppId,
+  setTriggerFix,
   uninstallApp,
 } from "./api";
 import { addToSteam, launchShortcut, removeFromSteam } from "./steamShortcuts";
@@ -253,6 +255,28 @@ const Content: React.FC = () => {
       toaster.toast({
         title: "SD Data Enabled",
         body: `${res.app.name} downloads will now use the SD card`,
+      });
+      await refreshInstalled();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleToggleTriggerFix = async (app: InstalledApp) => {
+    const next = !app.triggerFix;
+    setBusy(`${next ? "Enabling" : "Disabling"} L2/R2 trigger fix for ${app.name}...`);
+    setError(null);
+    try {
+      const res = await setTriggerFix(app.id, next);
+      const appid = await addToSteam(res.launchSpec, res.app.steamAppId);
+      await saveSteamAppId(res.app.id, appid);
+      toaster.toast({
+        title: next ? "Trigger Fix Enabled" : "Trigger Fix Disabled",
+        body: next
+          ? `${res.app.name} will use digital + analog L2/R2 bridge`
+          : `${res.app.name} restored to default Steam gamepad`,
       });
       await refreshInstalled();
     } catch (err) {
@@ -766,6 +790,34 @@ const Content: React.FC = () => {
                         </DialogButton>
                       </div>
                     )}
+
+                    <div style={{ marginBottom: "6px" }}>
+                      <DialogButton
+                        disabled={Boolean(busy)}
+                        onClick={() => handleToggleTriggerFix(app)}
+                        style={{
+                          width: "100%",
+                          padding: "6px 8px",
+                          fontSize: "11px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "6px",
+                          backgroundColor: app.triggerFix
+                            ? "rgba(59, 130, 246, 0.22)"
+                            : "rgba(255, 255, 255, 0.06)",
+                          border: app.triggerFix
+                            ? "1px solid rgba(96, 165, 250, 0.55)"
+                            : "1px solid rgba(255, 255, 255, 0.08)",
+                          color: app.triggerFix ? "#93c5fd" : "#d1d5db",
+                        }}
+                      >
+                        <FaGamepad />
+                        <span>
+                          {app.triggerFix ? "L2/R2 Trigger Fix: ON" : "L2/R2 Trigger Fix: OFF"}
+                        </span>
+                      </DialogButton>
+                    </div>
 
                     <Focusable
                       flow-children="horizontal"

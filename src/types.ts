@@ -68,6 +68,7 @@ export interface InstalledApp {
   installDir: string;
   storageRoot?: string;
   compatDataPath?: string | null;
+  triggerFix?: boolean;
   baseApk: string;
   splitCount: number;
   obbCount: number;

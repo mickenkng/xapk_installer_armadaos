@@ -24,7 +24,7 @@ export async function addToSteam(launch: LaunchSpec, existingAppId?: number | nu
   } catch {
     // Best-effort rename
   }
-  if (launch.launchOptions) {
+  if (typeof launch.launchOptions === "string") {
     try {
       if (client.SetShortcutLaunchOptions) {
         client.SetShortcutLaunchOptions(appid, launch.launchOptions);

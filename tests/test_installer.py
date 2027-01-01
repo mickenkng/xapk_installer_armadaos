@@ -237,6 +237,23 @@ class TestSplitApkInstaller(unittest.TestCase):
         self.assertFalse(dest.exists())
         self.assertFalse(compat_dir.exists())
 
+    def test_set_trigger_fix_launch_options(self) -> None:
+        apk_path = self.root / "ActionGame.apk"
+        apk_path.write_bytes(_make_fake_apk_bytes("action"))
+        res = self.installer.install_bundle(str(apk_path))
+        app_id = res["app"]["id"]
+        self.assertFalse(res["app"]["triggerFix"])
+        self.assertNotIn("trigger_bridge.py", res["launchSpec"]["launchOptions"])
+
+        enabled = self.installer.set_trigger_fix(app_id, True)
+        self.assertTrue(enabled["app"]["triggerFix"])
+        self.assertIn("trigger_bridge.py", enabled["launchSpec"]["launchOptions"])
+        self.assertIn("%command%", enabled["launchSpec"]["launchOptions"])
+
+        disabled = self.installer.set_trigger_fix(app_id, False)
+        self.assertFalse(disabled["app"]["triggerFix"])
+        self.assertNotIn("trigger_bridge.py", disabled["launchSpec"]["launchOptions"])
+
 
 if __name__ == "__main__":
     unittest.main()

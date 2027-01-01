@@ -591,6 +591,7 @@ class SplitApkInstaller:
             "installDir": str(dest_dir),
             "storageRoot": str(target_root),
             "compatDataPath": compat_data_path,
+            "triggerFix": bool(existing.get("triggerFix", False)) if existing else False,
             "baseApk": str(base_apk_path),
             "splitCount": len(installed_splits),
             "obbCount": len(installed_obbs),
@@ -606,6 +607,22 @@ class SplitApkInstaller:
             "launchSpec": self._make_launch_spec(record),
             "isUpdate": is_update,
             "movedStorage": moved_storage,
+        }
+
+    def set_trigger_fix(self, app_id: str, enabled: bool) -> Dict[str, Any]:
+        """Toggle the uinput digital L2/R2 trigger bridge for an installed app."""
+        state = self._load_state()
+        record = state.get(app_id)
+        if not record:
+            raise ValueError(f"App not found: {app_id}")
+
+        record["triggerFix"] = bool(enabled)
+        state[app_id] = record
+        self._save_state(state)
+
+        return {
+            "app": record,
+            "launchSpec": self._make_launch_spec(record),
         }
 
     def enable_sd_compatdata(self, app_id: str) -> Dict[str, Any]:
@@ -641,14 +658,18 @@ class SplitApkInstaller:
     def _make_launch_spec(self, record: Dict[str, Any]) -> Dict[str, Any]:
         has_wrapper = os.path.isfile(ARMADA_LAUNCH_WRAPPER)
         compat_data_path = record.get("compatDataPath")
+        trigger_fix = bool(record.get("triggerFix", False))
+
+        parts: List[str] = []
         if compat_data_path:
-            env_prefix = f"STEAM_COMPAT_DATA_PATH={shlex.quote(str(compat_data_path))}"
-            if has_wrapper:
-                launch_options = f"{env_prefix} {ARMADA_LAUNCH_WRAPPER} %command%"
-            else:
-                launch_options = f"{env_prefix} %command%"
-        else:
-            launch_options = f"{ARMADA_LAUNCH_WRAPPER} %command%" if has_wrapper else ""
+            parts.append(f"STEAM_COMPAT_DATA_PATH={shlex.quote(str(compat_data_path))}")
+        if trigger_fix:
+            bridge_script = Path(__file__).resolve().parent / "trigger_bridge.py"
+            parts.append(f"python3 {shlex.quote(str(bridge_script))} --")
+        if has_wrapper:
+            parts.append(ARMADA_LAUNCH_WRAPPER)
+
+        launch_options = (" ".join(parts) + " %command%") if parts else ""
 
         return {
             "name": record["name"],

@@ -25,4 +25,7 @@ export const saveSteamAppId = callable<[appId: string, steamAppId: number], bool
 export const enableSdCompatData = callable<[appId: string], EnableCompatDataResult>(
   "enable_sd_compatdata"
 );
+export const setTriggerFix = callable<[appId: string, enabled: boolean], EnableCompatDataResult>(
+  "set_trigger_fix"
+);
 export const uninstallApp = callable<[appId: string], UninstallResult>("uninstall_app");

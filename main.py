@@ -58,6 +58,10 @@ class Plugin:
         decky.logger.info("Enabling SD compatdata for app: %s", app_id)
         return self.installer.enable_sd_compatdata(app_id)
 
+    async def set_trigger_fix(self, app_id: str, enabled: bool) -> Dict[str, Any]:
+        decky.logger.info("Setting trigger fix for %s: %s", app_id, enabled)
+        return self.installer.set_trigger_fix(app_id, enabled)
+
     async def uninstall_app(self, app_id: str) -> Dict[str, Any]:
         decky.logger.info("Uninstalling app: %s", app_id)
         return self.installer.uninstall_app(app_id)
